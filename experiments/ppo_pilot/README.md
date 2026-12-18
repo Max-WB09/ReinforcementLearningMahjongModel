@@ -1,8 +1,7 @@
 # Piloto PPO para Riichi Mahjong sem cincos vermelhos
 
-Este piloto roda separado do avaliador existente. O piloto usa MahJax 0.4.1; o
-`pyproject.toml` e o avaliador original continuam no MahJax 0.1.6. Use **outro
-ambiente virtual** para não misturar as dependências.
+O piloto usa MahJax 0.4.1 em um **ambiente virtual separado**. O
+`pyproject.toml` e o avaliador original continuam no MahJax 0.1.6.
 
 ## Reproduzir em CPU
 
@@ -12,46 +11,63 @@ Na raiz do repositório, com Python 3.12:
 python3.12 -m venv .venv-ppo
 .venv-ppo/bin/python -m pip install -r experiments/ppo_pilot/requirements.txt
 .venv-ppo/bin/python -m pip check
-JAX_PLATFORMS=cpu .venv-ppo/bin/python experiments/ppo_pilot/test_credit.py
+(cd experiments/ppo_pilot && JAX_PLATFORMS=cpu ../../.venv-ppo/bin/python -m unittest -v)
 .venv-ppo/bin/python experiments/ppo_pilot/run.py --output experiments/ppo_pilot/outputs/cpu-01
 ```
 
-Use um caminho novo em `--output` a cada execução. A pasta guarda os logs de
-treino, dois checkpoints, `training_summary.json` (terminais observados por
-modelo) e `evaluation.json`. Os checkpoints são gerados localmente, não vêm no
-Git. Para repetir só a avaliação com os pesos congelados:
+Use uma pasta nova em `--output`. Ela guarda dois checkpoints, logs,
+`training_summary.json` e `evaluation.json`. Os pesos não são versionados.
+Para reavaliar os mesmos pesos com mais aberturas e todos os assentos:
 
 ```sh
-JAX_PLATFORMS=cpu .venv-ppo/bin/python experiments/ppo_pilot/evaluate.py experiments/ppo_pilot/outputs/cpu-01
+JAX_PLATFORMS=cpu .venv-ppo/bin/python experiments/ppo_pilot/evaluate.py \
+  experiments/ppo_pilot/outputs/cpu-01 --seeds 1729 314159 --focal-seats 0 1 2 3
 ```
 
 ## O que muda entre os modelos
 
-- **Controle:** variação de pontos do simulador, sem bônus ou penalidade extra
-  por colocação.
-- **Penalidade:** mesma configuração e recompensa, exceto por uma dedução
-  ilustrativa de 10.000 pontos para quem fica em 4º, aplicada uma única vez no
-  fim do hanchan. O piloto não tem penalidade por deal-in nem CVaR.
+Os dois treinam em hanchan, no-red, com as mesmas regras e sem *uma*.
+O **Baseline** recebe só a recompensa original. O **PPO com penalidades de
+risco** desconta um valor fixo de cada assento que sofreu uma perda severa ao
+fim do kyoku, e desconta outro valor fixo somente do 4º colocado no terminal
+real do hanchan. Uma mesma transição pode conter as duas penalidades. O
+desempate usa o vento inicial. O treino não aplica penalidade por deal-in e
+não otimiza CVaR.
 
-O treino usa autojogo, a mesma semente (0), seis atualizações e uma rede
-pequena para CPU. A avaliação usa a semente 1729, sem penalidade, com três
-oponentes congelados do controle: primeiro a mesa toda de controle, depois
-somente o assento 0 substituído. O mesmo início e os fluxos de sorteio de
-ações por assento são reaproveitados; as trajetórias podem divergir. Um replay
-da mesa controle verifica que a penalidade não muda recompensas intermediárias
-e incide só sobre o 4º no terminal. Os pontos do relatório incluem o acerto
-regular dos depósitos de riichi, mas nenhuma penalidade artificial.
+Os parâmetros de demonstração, em **centenas de pontos**, são limiar inclusivo
+de −80, penalidade local de 20 e penalidade terminal de 100. Podem ser
+alterados por `--severe-loss-threshold`, `--severe-penalty` e
+`--fourth-penalty`. São valores de piloto; fixe e justifique os valores antes
+dos experimentos do TCC. Um limiar menos negativo, por exemplo `-10`, é útil
+para exercitar a penalidade num teste curto. A flag muda o limiar de contagem
+para ambos os braços; apenas o braço de risco desconta as penalidades.
 
-Isso testa o fluxo **treinar → salvar → carregar → jogar**. Duas partidas não
-medem a força dos agentes. Para avaliar a hipótese do TCC, repita treinos e
-testes com sementes independentes e alterne o agente pelos quatro assentos.
-Nenhum benchmark de GPU foi feito.
+## Avaliação
+
+Os pesos ficam congelados; não há penalidades na avaliação. As mesas
+compartilham a abertura e os fluxos de sorteio de ações por assento. Ao
+comparar os modelos, substituímos apenas o assento focal, mantendo os três
+outros com pesos congelados do Baseline. A comparação padrão usa uma única
+abertura e um assento e não mede força de jogo.
+
+O relatório inclui as variações brutas de pontuação por mão concluída, em
+centenas de pontos, e o **CVaR empírico da cauda inferior de 5%** de cada
+modelo. Se 5% de N não for inteiro, só a fração necessária da próxima mão
+entra na média. Sem mãos completas o CVaR é nulo. Acertos restantes dos
+depósitos de riichi entram no placar do hanchan, mas não na variação da última
+mão. Uma partida não concluída não tem colocação; suas mãos concluídas podem
+contribuir para o CVaR.
+
+Este é um piloto de autojogo com rede reduzida e seis atualizações em CPU.
+Não implementa todos os cenários do Volume v13: o relatório ainda não mede
+deal-in e não há mesa RandomAgent nesse script. Não foi feito benchmark de
+GPU. Para testar a hipótese, repita treino e avaliação com sementes
+independentes e posições alternadas, e reporte a incerteza por partida.
 
 ## Origem e versões
 
 `feature.py`, `network.py` e `train.py` vêm dos
 [exemplos PPO do MahJax v0.4.1](https://github.com/nissymori/mahjax/tree/v0.4.1/examples/ppo),
-sob a [licença Apache 2.0](LICENSE). A rede foi reduzida para CPU e o treinador
-registra os terminais. Os pesos públicos do MahJax não são utilizados.
-JAX/JAXlib 0.6.2 e Orbax 0.11.20 evitam a incompatibilidade observada entre
-JAX 0.12.1 e a versão de Flax do exemplo.
+sob a [licença Apache 2.0](LICENSE). A rede foi reduzida para CPU. Os pesos
+públicos do MahJax não são utilizados. JAX/JAXlib 0.6.2 e Orbax 0.11.20 evitam
+a incompatibilidade observada entre JAX 0.12.1 e o Flax do exemplo.

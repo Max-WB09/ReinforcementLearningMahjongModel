@@ -1,8 +1,8 @@
 # Derived from MahJax v0.4.1; see LICENSE and README.md. Modified for this pilot.
-"""Train a mahjong agent from scratch with PPO. One network plays all four seats.
+"""Train a no-red hanchan agent from scratch with PPO. One network plays all four seats.
 
-    python train.py                                     # riichi mahjong with red fives (Tenhou rules)
-    python train.py "order_points=[450,50,-150,-350]"   # other points for the final places
+    python train.py                                     # baseline with the original reward
+    python train.py severe_penalty=20 fourth_penalty=100  # illustrative pilot penalties
 """
 
 import time
@@ -15,20 +15,22 @@ import optax
 from flax import serialization
 from flax.training.train_state import TrainState
 from omegaconf import OmegaConf
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import mahjax
-from mahjax.wrappers.auto_reset_wrapper import auto_reset
 
 from feature import features
 from network import ActorCritic
+from risk import ZERO_UMA, hand_event, shape_reward
 
 
 class Config(BaseModel, extra="forbid"):
-    # Rules
-    env: Literal["red_4p", "no_red_4p"] = "red_4p"  # no_red_4p: without red fives
-    round_mode: Literal["half", "east", "single"] = "half"  # East-South games, East games or single rounds
-    order_points: list[int] = [350, 50, -150, -250]  # for 1st to 4th place, in hundreds of points
+    env: Literal["no_red_4p"] = "no_red_4p"
+    round_mode: Literal["half"] = "half"
+    # Hundreds of points, as in MahJax. Both penalties are zero in the baseline.
+    severe_loss_threshold: int = Field(default=-80, lt=0)
+    severe_penalty: int = Field(default=0, ge=0)
+    fourth_penalty: int = Field(default=0, ge=0)
     # Data of one update, on all GPUs together
     num_envs: int = 8192
     num_steps: int = 256
@@ -52,8 +54,7 @@ class Config(BaseModel, extra="forbid"):
 
 
 cfg = Config(**OmegaConf.to_object(OmegaConf.from_cli())) if __name__ == "__main__" else Config()
-env = mahjax.make(cfg.env, round_mode=cfg.round_mode, order_points=cfg.order_points)
-env_step = auto_reset(env.step, env.init)  # starts a new game when one ends
+env = mahjax.make(cfg.env, round_mode=cfg.round_mode, order_points=list(ZERO_UMA))
 network = ActorCritic(env.num_actions)
 
 NUM_GPUS = jax.local_device_count()
@@ -61,6 +62,28 @@ NUM_ENVS = cfg.num_envs // NUM_GPUS  # on each GPU
 NUM_MINIBATCHES = cfg.num_envs * cfg.num_steps // cfg.minibatch_size
 REWARD_SCALE = 320  # MahJax counts in hundreds of points: 1.0 is 32,000 points
 BINS = jnp.linspace(-3, 3, network.num_bins)  # the value head is a distribution over these values
+
+
+class RolloutState(NamedTuple):
+    table: object
+    opening_score: jax.Array
+
+
+def step_table(previous, action, key):
+    # Same split as upstream auto_reset. Read events before replacing terminal state.
+    step_key, reset_key = jax.random.split(key)
+    current = env.step(previous.table, action, step_key)
+    event = hand_event(previous.table, current, previous.opening_score)
+    reward, severe = shape_reward(
+        current.rewards, event, threshold=cfg.severe_loss_threshold,
+        severe_penalty=cfg.severe_penalty, fourth_penalty=cfg.fourth_penalty,
+    )
+    done = current.terminated | current.truncated
+    reset = env.init(reset_key)
+    opening_score = jnp.where(event.completed, current.round_state.score, previous.opening_score)
+    table = jax.lax.cond(done, lambda: reset, lambda: current)
+    opening_score = jnp.where(done, reset.round_state.score, opening_score)
+    return RolloutState(table, opening_score), reward, done, event, severe
 
 
 class Transition(NamedTuple):
@@ -71,7 +94,10 @@ class Transition(NamedTuple):
     log_prob: jax.Array
     value: jax.Array
     reward: jax.Array  # of all four players
-    done: jax.Array  # the game ended
+    done: jax.Array  # terminal or truncated: do not bootstrap across a reset
+    match_ended: jax.Array
+    completed_hand: jax.Array
+    severe_events: jax.Array
 
 
 def log_policy(logits, legal):
@@ -87,20 +113,26 @@ def rollout(params, state, key):
 
     def step(state, key):
         action_key, env_key = jax.random.split(key)
-        obs = jax.vmap(env.observe)(state)
+        table = state.table
+        obs = jax.vmap(env.observe)(table)
         logits, value_logits = network.apply(params, jax.vmap(features)(obs))
-        log_probs = log_policy(logits, state.legal_action_mask)
+        log_probs = log_policy(logits, table.legal_action_mask)
         action = jax.random.categorical(action_key, log_probs)
-        next_state = jax.vmap(env_step)(state, action, jax.random.split(env_key, NUM_ENVS))
+        next_state, reward, done, event, severe = jax.vmap(step_table)(
+            state, action, jax.random.split(env_key, NUM_ENVS)
+        )
         return next_state, Transition(
             obs=obs,
-            legal=state.legal_action_mask,
-            player=state.current_player,
+            legal=table.legal_action_mask,
+            player=table.current_player,
             action=action,
             log_prob=select(log_probs, action),
             value=(jax.nn.softmax(value_logits) * BINS).sum(axis=1),
-            reward=next_state.rewards / REWARD_SCALE,
-            done=next_state.terminated,
+            reward=reward / REWARD_SCALE,
+            done=done,
+            match_ended=event.terminal,
+            completed_hand=event.completed,
+            severe_events=severe.sum(axis=-1),
         )
 
     return jax.lax.scan(step, state, jax.random.split(key, cfg.num_steps))
@@ -193,14 +225,20 @@ def train_step(train_state, env_state, key):
     rollout_key, update_key = jax.random.split(key)
     env_state, t = rollout(train_state.params, env_state, rollout_key)
     train_state, metrics = update(train_state, t, update_key)
-    metrics = {**metrics, "terminals": t.done.sum()}
+    metrics = {
+        **metrics,
+        "terminals": jax.lax.psum(t.match_ended.sum(), "gpu"),
+        "hands": jax.lax.psum(t.completed_hand.sum(), "gpu"),
+        "severe_events": jax.lax.psum(t.severe_events.sum(), "gpu"),
+    }
     return train_state, env_state, metrics
 
 
 def main():
     print(cfg)
     key, network_key, env_key = jax.random.split(jax.random.PRNGKey(cfg.seed), 3)
-    env_state = jax.pmap(jax.vmap(env.init))(jax.random.split(env_key, (NUM_GPUS, NUM_ENVS)))
+    table = jax.pmap(jax.vmap(env.init))(jax.random.split(env_key, (NUM_GPUS, NUM_ENVS)))
+    env_state = RolloutState(table, table.round_state.score)
     params = network.init(network_key, features(env.observe(env.init(env_key)))[None])
     optimizer = optax.adamw(switch(cfg.lr, cfg.lr_final), eps=1e-5)
     train_state = TrainState.create(apply_fn=network.apply, params=params, tx=optimizer)

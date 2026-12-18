@@ -1,4 +1,4 @@
-"""Reload two frozen PPO policies and compare them on a held-out opening seed."""
+"""Evaluate frozen no-red PPO policies with raw hand outcomes and paired openings."""
 
 import argparse
 import json
@@ -12,95 +12,97 @@ import numpy as np
 
 from feature import features
 from network import ActorCritic
-from run import CHECKPOINT, PENALTIES
+from risk import ZERO_UMA, cvar_5_percent, hand_event
+from run import ARMS, CHECKPOINT
 
-SEED = 1729
-FOCAL = 0
 MAX_ACTIONS = 3000
 
 
-def evaluate(run_dir):
-    control_env, penalty_env = (
-        mahjax.make("no_red_4p", round_mode="half", order_points=[0, 0, 0, penalty])
-        for penalty in PENALTIES.values()
-    )
-    network = ActorCritic(control_env.num_actions)
-    key = jax.random.PRNGKey(SEED)
-    initial = control_env.init(key)
-    template = network.init(key, features(control_env.observe(initial))[None])
-    control, penalty = (
-        serialization.from_bytes(template, (run_dir / arm / CHECKPOINT).read_bytes())
-        for arm in PENALTIES
-    )
-    for policy in (control, penalty):
-        if not all(np.isfinite(leaf).all() for leaf in jax.tree.leaves(policy)):
+def evaluate(run_dir, seeds=(1729,), focal_seats=(0,)):
+    env = mahjax.make("no_red_4p", round_mode="half", order_points=list(ZERO_UMA))
+    network = ActorCritic(env.num_actions)
+    template_key = jax.random.PRNGKey(0)
+    template = network.init(template_key, features(env.observe(env.init(template_key)))[None])
+    policies = {
+        arm: serialization.from_bytes(template, (run_dir / arm / CHECKPOINT).read_bytes())
+        for arm in ARMS
+    }
+    for params in policies.values():
+        if not all(np.isfinite(leaf).all() for leaf in jax.tree.leaves(params)):
             raise RuntimeError("Non-finite checkpoint")
-    if all(np.array_equal(x, y) for x, y in zip(jax.tree.leaves(control), jax.tree.leaves(penalty))):
-        raise RuntimeError("Pilot checkpoints are identical")
+    baseline = policies["baseline"]
 
     @jax.jit
     def decide(params, state, choice_key):
-        logits, _ = network.apply(params, features(control_env.observe(state))[None])
+        logits, _ = network.apply(params, features(env.observe(state))[None])
         return jax.random.categorical(
             choice_key, jnp.where(state.legal_action_mask, logits[0], -1e9)
         ).astype(jnp.int32)
 
-    step = jax.jit(control_env.step)
-    step_penalty = jax.jit(penalty_env.step)
+    @jax.jit
+    def step(state, action, step_key, opening_score):
+        new = env.step(state, action, step_key)
+        return new, hand_event(state, new, opening_score)
+
     results = {}
-    terminal_delta = None
-    for arm, focal_policy in zip(PENALTIES, (control, penalty)):
-        state = initial
-        replay = penalty_env.init(key) if arm == "control" else None
-        seat_actions = [0] * 4
-        for actions in range(1, MAX_ACTIONS + 1):
-            seat = int(state.current_player)
-            choice_key = jax.random.fold_in(jax.random.fold_in(key, seat), seat_actions[seat])
-            seat_actions[seat] += 1
-            step_key = jax.random.fold_in(jax.random.fold_in(key, 4), actions)
-            action = decide(focal_policy if seat == FOCAL else control, state, choice_key)
-            if not bool(state.legal_action_mask[action]):
-                raise RuntimeError("Policy selected an illegal action")
-            state = step(state, action, step_key)
-            ended = bool(state.terminated)
-            if bool(state.truncated):
-                raise RuntimeError("Truncated match cannot be ranked")
-            if replay is not None:
-                replay = step_penalty(replay, action, step_key)
-                if bool(replay.terminated) != ended:
-                    raise RuntimeError("Placement penalty changed when the game ended")
-                delta = np.asarray(replay.rewards - state.rewards)
-                if not ended:
-                    np.testing.assert_array_equal(delta, np.zeros(4))
-            if ended:
-                score = np.asarray(state.round_state.score)
-                winds = np.asarray(state.round_state.init_wind)
-                order = np.lexsort((winds, -score))
-                ranks = np.argsort(order) + 1
-                if replay is not None:
-                    expected = np.zeros(4)
-                    expected[order[-1]] = PENALTIES["fourth_penalty"]
-                    np.testing.assert_array_equal(delta, expected)
-                    terminal_delta = delta.astype(int).tolist()
-                results[arm] = {
-                    "actions": actions, "scores_in_hundreds": score.tolist(),
-                    "initial_winds": winds.tolist(), "ranks_by_seat": ranks.tolist(),
+    for arm, focal_policy in policies.items():
+        matches = []
+        deltas = []
+        for seed in seeds:
+            key = jax.random.PRNGKey(seed)
+            initial = env.init(key)
+            for focal in focal_seats:
+                state = initial
+                opening_score = initial.round_state.score
+                seat_actions = [0] * 4
+                match_deltas = []
+                for actions in range(1, MAX_ACTIONS + 1):
+                    seat = int(state.current_player)
+                    choice_key = jax.random.fold_in(jax.random.fold_in(key, seat), seat_actions[seat])
+                    seat_actions[seat] += 1
+                    step_key = jax.random.fold_in(jax.random.fold_in(key, 4), actions)
+                    action = decide(focal_policy if seat == focal else baseline, state, choice_key)
+                    if not bool(state.legal_action_mask[action]):
+                        raise RuntimeError("Policy selected an illegal action")
+                    state, event = step(state, action, step_key, opening_score)
+                    if bool(event.completed):
+                        match_deltas.append(int(event.delta[focal]))
+                        opening_score = state.round_state.score
+                    if bool(event.terminal) or bool(state.terminated) or bool(state.truncated):
+                        break
+                match = {
+                    "seed": seed, "focal_seat": focal, "actions": actions, "completed": bool(event.terminal),
+                    "initial_winds": np.asarray(state.round_state.init_wind).tolist(),
+                    "raw_hand_deltas_in_hundreds": match_deltas,
                 }
-                break
-        else:
-            raise RuntimeError(f"{arm} did not finish within the action cap")
-    return {
-        "seed": SEED, "focal_seat": FOCAL, "matches": results,
-        "control_replay_terminal_delta_in_hundreds": terminal_delta,
-    }
+                if match["completed"]:
+                    scores = np.asarray(state.round_state.score)
+                    order = np.lexsort((match["initial_winds"], -scores))
+                    match["scores_in_hundreds"] = scores.tolist()
+                    match["ranks_by_seat"] = (np.argsort(order) + 1).tolist()
+                matches.append(match)
+                deltas.extend(match_deltas)
+        results[arm] = {
+            "completed_hands": len(deltas),
+            "completed_matches": sum(m["completed"] for m in matches),
+            "cvar_5pct_in_hundreds": cvar_5_percent(deltas),
+            "matches": matches,
+        }
+    return {"tail_fraction": 0.05, "opponents": "three frozen baselines", "arms": results}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_dir", type=Path)
-    directory = parser.parse_args().run_dir
-    report = json.dumps(evaluate(directory), indent=2) + "\n"
-    (directory / "evaluation.json").write_text(report)
+    parser.add_argument("--seeds", type=int, nargs="+", default=[1729])
+    parser.add_argument("--focal-seats", type=int, nargs="+", choices=range(4), default=[0])
+    args = parser.parse_args()
+    if len(set(args.seeds)) != len(args.seeds) or len(set(args.focal_seats)) != len(args.focal_seats):
+        parser.error("seeds and focal seats must not contain duplicates")
+    if not all(1 <= seed <= 2**32 - 1 for seed in args.seeds):
+        parser.error("evaluation seeds must be nonzero unsigned 32-bit integers (training uses 0)")
+    report = json.dumps(evaluate(args.run_dir, args.seeds, args.focal_seats), indent=2) + "\n"
+    (args.run_dir / "evaluation.json").write_text(report)
     print(report, end="")
 
 
