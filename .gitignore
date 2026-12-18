@@ -218,3 +218,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Ambiente isolado do piloto PPO
+.venv-ppo/
